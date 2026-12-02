@@ -38,15 +38,14 @@ impl Waypoint {
         let hop_rel_distance = (other as i32) - (self as i32);
         let signed_count = i32::try_from(Self::count()).expect("asserted const");
 
-        let distance = if hop_rel_distance <= 0 {
-            hop_rel_distance + signed_count
+        if hop_rel_distance == 0 {
+            Self::count()
         } else {
-            hop_rel_distance % signed_count
-        };
-
-        distance
-            .try_into()
-            .expect("in range from const assert, addition and mod give max of Self::count()")
+            hop_rel_distance
+                .rem_euclid(signed_count)
+                .try_into()
+                .expect("asserted to be less than max by const assert")
+        }
     }
 }
 
