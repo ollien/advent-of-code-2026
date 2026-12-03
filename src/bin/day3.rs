@@ -5,11 +5,12 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
+use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Coordinate {
-    row: u16,
-    col: u16,
+    row: i16,
+    col: i16,
 }
 
 type Square = [Coordinate; 4];
@@ -41,8 +42,8 @@ impl Coordinate {
             return None;
         };
 
-        let row = self.row.checked_add_signed(row_offset)?;
-        let col = self.col.checked_add_signed(col_offset)?;
+        let row = self.row.checked_add(row_offset)?;
+        let col = self.col.checked_add(col_offset)?;
 
         Some(Coordinate { row, col })
     }
@@ -67,7 +68,8 @@ fn part1(coords: &BTreeSet<Coordinate>) -> usize {
             .filter(|coord| *coord != a && coord.row == a.row);
 
         for b in b_iter {
-            let distance = a.col.abs_diff(b.col);
+            let distance = if a > b { a.col - b.col } else { b.col - a.col }.abs();
+
             let c = Coordinate {
                 row: a.row + distance,
                 ..a
@@ -96,17 +98,7 @@ fn part2(coords: &BTreeSet<Coordinate>) -> usize {
                 continue;
             }
 
-            let offset = b - a;
-            let next_offset = Offset {
-                row: offset.col,
-                col: -offset.row,
-            };
-
-            let Some(c) = a.checked_add(next_offset) else {
-                continue;
-            };
-
-            let Some(d) = b.checked_add(next_offset) else {
+            let Some((c, d)) = with_rotated_corners(a, b) else {
                 continue;
             };
 
@@ -118,6 +110,61 @@ fn part2(coords: &BTreeSet<Coordinate>) -> usize {
     }
 
     seen_squares.len()
+}
+
+fn with_rotated_corners(a: Coordinate, b: Coordinate) -> Option<(Coordinate, Coordinate)> {
+    let level = Level::new();
+
+    dispatch!(level, simd => simd_with_rotated_corners(simd, a, b))
+}
+
+fn simd_with_rotated_corners<S: Simd>(
+    simd: S,
+    a: Coordinate,
+    b: Coordinate,
+) -> Option<(Coordinate, Coordinate)> {
+    let offset = b - a;
+    let next_offset = Offset {
+        row: offset.col,
+        col: -offset.row,
+    };
+
+    let Ok(row_offset) = i16::try_from(next_offset.row) else {
+        return None;
+    };
+
+    let Ok(col_offset) = i16::try_from(next_offset.col) else {
+        return None;
+    };
+
+    // There's no point in trying to do a chunked thing here if we don't support this SIMD
+    const { assert!(S::i16s::LEN >= 4) };
+
+    let mut points = S::i16s::splat(simd, 0);
+    points.as_mut_slice()[0..4].copy_from_slice(&[a.row, b.row, a.col, b.col]);
+
+    let mut offsets = S::i16s::splat(simd, 0);
+    offsets.as_mut_slice()[0..4].copy_from_slice(&[row_offset, row_offset, col_offset, col_offset]);
+
+    let added = points + offsets;
+    let negative_mask = added.simd_lt(0).to_bitmask();
+
+    if negative_mask > 0 {
+        None
+    } else {
+        let added_slice = added.as_slice();
+        let c = Coordinate {
+            row: added_slice[0],
+            col: added_slice[2],
+        };
+
+        let d = Coordinate {
+            row: added_slice[1],
+            col: added_slice[3],
+        };
+
+        Some((c, d))
+    }
 }
 
 fn make_square(a: Coordinate, b: Coordinate, c: Coordinate, d: Coordinate) -> Square {
