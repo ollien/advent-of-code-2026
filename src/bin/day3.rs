@@ -1,11 +1,12 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read},
     ops::Sub,
 };
 
 use anyhow::{Context, anyhow};
-use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch};
+use fearless_simd::{Level, Simd, SimdBase, SimdInt, SimdMask, dispatch, u64x4};
+use itertools::Itertools;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Coordinate {
@@ -59,35 +60,9 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn part1(coords: &BTreeSet<Coordinate>) -> usize {
-    let mut seen_squares = BTreeSet::new();
-    for a in coords.iter().copied() {
-        let b_iter = coords
-            .iter()
-            .copied()
-            .filter(|coord| *coord != a && coord.row == a.row);
-
-        for b in b_iter {
-            let distance = if a > b { a.col - b.col } else { b.col - a.col }.abs();
-
-            let c = Coordinate {
-                row: a.row + distance,
-                ..a
-            };
-
-            let d = Coordinate {
-                row: b.row + distance,
-                ..b
-            };
-
-            let square = make_square(a, b, c, d);
-            if coords.contains(&c) && coords.contains(&d) {
-                seen_squares.insert(square);
-            }
-        }
-    }
-
-    seen_squares.len()
+fn part1(coords: &BTreeSet<Coordinate>) -> u64 {
+    let level = Level::new();
+    dispatch!(level, simd => part1_simd(simd, coords))
 }
 
 fn part2(coords: &BTreeSet<Coordinate>) -> usize {
@@ -110,6 +85,105 @@ fn part2(coords: &BTreeSet<Coordinate>) -> usize {
     }
 
     seen_squares.len()
+}
+
+fn part1_simd<S: Simd>(simd: S, coords: &BTreeSet<Coordinate>) -> u64 {
+    let coords_by_row =
+        coords
+            .iter()
+            .copied()
+            .fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut acc, coord| {
+                acc.entry(coord.row)
+                    .or_insert(BTreeSet::new())
+                    .insert(coord);
+
+                acc
+            });
+
+    let bitmasks = coords_by_row.into_iter().map(|(row, row_coords)| {
+        let row_bitmasks = row_coords.into_iter().fold([0u64; 3], |mut acc, coord| {
+            let idx = usize::from(coord.col.unsigned_abs() / 64);
+            let shift = coord.col - 64 * (coord.col / 64);
+
+            acc[idx] |= (1u64 << 63) >> shift;
+
+            acc
+        });
+
+        (row, row_bitmasks)
+    });
+
+    let bitmask_vecs = bitmasks
+        .map(|(row, row_bitmasks)| {
+            (
+                row,
+                u64x4::from_slice(
+                    simd,
+                    &[row_bitmasks[0], row_bitmasks[1], row_bitmasks[2], 0],
+                ),
+            )
+        })
+        .array_combinations();
+
+    let mut count_vec = u64x4::splat(simd, 0);
+    for [(row1, bitmask1_vec), (row2, bitmask2_vec)] in bitmask_vecs {
+        let combined_bitmasks = bitmask1_vec & bitmask2_vec;
+        let num_ones = combined_bitmasks.count_ones().reduce_sum();
+        if num_ones <= 1 {
+            continue;
+        }
+
+        let distance = row1.abs_diff(row2);
+        let mut check_mask = combined_bitmasks;
+        shift_vec_left(simd, &mut check_mask, distance.into());
+
+        let checked_vec = combined_bitmasks & check_mask;
+
+        count_vec += checked_vec.count_ones();
+    }
+
+    count_vec.reduce_sum()
+}
+
+fn shift_vec_left<S: Simd>(simd: S, vec: &mut u64x4<S>, offset: usize) {
+    if offset >= 64 * 4 {
+        *vec = u64x4::splat(simd, 0);
+
+        return;
+    }
+
+    let slice = vec.as_mut_slice();
+    let mut out: [u64; 4] = slice.try_into().expect("exactly four long");
+    for (idx, _item) in slice.iter().enumerate() {
+        let mut remaining_offset = offset;
+        for step_idx in (0..=idx).rev() {
+            let step_offset = remaining_offset.min(64);
+            remaining_offset -= step_offset;
+
+            if step_idx > 0 {
+                let lost_bit_mask = if step_offset == 64 {
+                    !0
+                } else {
+                    !(!0 >> step_offset)
+                };
+
+                let lost_bits = out[step_idx] & lost_bit_mask;
+                out[step_idx - 1] |= if step_offset == 0 {
+                    lost_bits
+                } else {
+                    lost_bits >> (64 - step_offset)
+                };
+            }
+
+            out[step_idx] = if step_offset == 64 {
+                0
+            } else {
+                out[step_idx] << step_offset
+            };
+        }
+    }
+
+    slice.swap_with_slice(&mut out);
 }
 
 fn with_rotated_corners(a: Coordinate, b: Coordinate) -> Option<(Coordinate, Coordinate)> {
@@ -198,4 +272,172 @@ fn parse_input<R: Read>(input_file: R) -> anyhow::Result<BTreeSet<Coordinate>> {
     }
 
     Ok(coords)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! simd_test {
+        ($simd:ident => $block:block) => {
+            fn inner<S: Simd>($simd: S) $block
+
+            dispatch!(Level::new(), simd => inner(simd));
+        };
+    }
+
+    #[test]
+    fn test_shift_u64x4() {
+        simd_test!(simd => {
+            let mut vec = u64x4::from_slice(
+                simd,
+                &[
+                    0xFF_FF_FF_FF_FF_FF_FF_F0,
+                    0xBA_00_00_00_00_00_00_B0,
+                    0xAB_00_00_00_00_00_00_A0,
+                    0x90_00_00_00_00_00_00_00,
+                ],
+            );
+
+            shift_vec_left(simd, &mut vec, 4);
+
+            let expected = [
+                0xFF_FF_FF_FF_FF_FF_FF_0B,
+                0xA0_00_00_00_00_00_0B_0A,
+                0xB0_00_00_00_00_00_0A_09,
+                0x00_00_00_00_00_00_00_00,
+            ];
+            assert_eq!(
+                vec.as_slice(),
+                expected,
+                "\n  left: {:#018x?}\n right: {:#018x?}",
+                vec.as_slice(),
+                expected,
+            );
+        });
+    }
+
+    #[test]
+    fn test_shift_u64x4_64() {
+        simd_test!(simd => {
+            let mut vec = u64x4::from_slice(
+                simd,
+                &[
+                    0xFF_FF_FF_FF_FF_FF_FF_F0,
+                    0xBA_00_00_00_00_00_00_B0,
+                    0xAB_00_00_00_00_00_00_A0,
+                    0x90_00_00_00_00_00_00_00,
+                ],
+            );
+
+            shift_vec_left(simd, &mut vec, 64);
+
+            let expected = [
+                0xBA_00_00_00_00_00_00_B0,
+                0xAB_00_00_00_00_00_00_A0,
+                0x90_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+            ];
+            assert_eq!(
+                vec.as_slice(),
+                expected,
+                "\n  left: {:#018x?}\n right: {:#018x?}",
+                vec.as_slice(),
+                expected,
+            );
+        });
+    }
+
+    #[test]
+    fn test_shift_u64x4_72() {
+        simd_test!(simd => {
+            let mut vec = u64x4::from_slice(
+                simd,
+                &[
+                    0xFF_FF_FF_FF_FF_FF_FF_F0,
+                    0xBA_00_00_00_00_00_00_B0,
+                    0xAB_00_00_00_00_00_00_A0,
+                    0x90_00_00_00_00_00_00_00,
+                ],
+            );
+
+            shift_vec_left(simd, &mut vec, 72);
+
+            let expected = [
+                0x00_00_00_00_00_00_B0_AB,
+                0x00_00_00_00_00_00_A0_90,
+                0x00_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+            ];
+            assert_eq!(
+                vec.as_slice(),
+                expected,
+                "\n  left: {:#018x?}\n right: {:#018x?}",
+                vec.as_slice(),
+                expected,
+            );
+        });
+    }
+
+    #[test]
+    fn test_shift_u64x4_128() {
+        simd_test!(simd => {
+            let mut vec = u64x4::from_slice(
+                simd,
+                &[
+                    0xFF_FF_FF_FF_FF_FF_FF_F0,
+                    0xBA_00_00_00_00_00_00_B0,
+                    0xAB_00_00_00_00_00_00_A0,
+                    0x90_00_00_00_00_00_00_00,
+                ],
+            );
+
+            shift_vec_left(simd, &mut vec, 128);
+
+            let expected = [
+                0xAB_00_00_00_00_00_00_A0,
+                0x90_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+            ];
+            assert_eq!(
+                vec.as_slice(),
+                expected,
+                "\n  left: {:#018x?}\n right: {:#018x?}",
+                vec.as_slice(),
+                expected,
+            );
+        });
+    }
+
+    #[test]
+    fn test_shift_u64x4_136() {
+        simd_test!(simd => {
+            let mut vec = u64x4::from_slice(
+                simd,
+                &[
+                    0xFF_FF_FF_FF_FF_FF_FF_F0,
+                    0xBA_00_00_00_00_00_00_B0,
+                    0xAB_00_00_00_00_00_00_A0,
+                    0x90_00_00_00_00_00_00_00,
+                ],
+            );
+
+            shift_vec_left(simd, &mut vec, 136);
+
+            let expected = [
+                0x00_00_00_00_00_00_A0_90,
+                0x00_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+                0x00_00_00_00_00_00_00_00,
+            ];
+            assert_eq!(
+                vec.as_slice(),
+                expected,
+                "\n  left: {:#018x?}\n right: {:#018x?}",
+                vec.as_slice(),
+                expected,
+            );
+        });
+    }
 }
