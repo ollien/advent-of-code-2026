@@ -45,14 +45,38 @@ fn part1_simd<S: Simd>(simd: S, coords: &BTreeSet<Coordinate>) -> u64 {
 }
 
 fn part2_simd<S: Simd>(simd: S, coords: &BTreeSet<Coordinate>) -> u64 {
-    let bitmask_vecs = row_bitmask_vecs(simd, coords).collect::<BTreeMap<_, _>>();
-    let bitmask_vec_combos = bitmask_vecs.iter().array_combinations();
+    let indexed_bitmask_vecs = row_bitmask_vecs(simd, coords).collect::<Vec<_>>();
+    let Some(&max_row) = indexed_bitmask_vecs.iter().map(|(row, _bitmask)| row).max() else {
+        // If there are no rows, then there are no squares!
+        return 0;
+    };
+
+    let bitmask_vecs = indexed_bitmask_vecs.into_iter().fold(
+        vec![None; usize::from(max_row) + 1],
+        |mut acc, (row, bitmask)| {
+            acc[usize::from(row)] = Some(bitmask);
+            acc
+        },
+    );
+
+    let bitmask_vec_combos = bitmask_vecs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, maybe_bitmask)| {
+            maybe_bitmask.map(|bitmask| {
+                (
+                    u16::try_from(idx).expect("guaranteed by max_row being u16"),
+                    bitmask,
+                )
+            })
+        })
+        .array_combinations();
 
     let mut count_vec = u64x4::splat(simd, 0);
     for [(row1, bitmask1_vec), (row2, bitmask2_vec)] in bitmask_vec_combos {
-        let distance = row1.abs_diff(*row2);
+        let distance = row1.abs_diff(row2);
 
-        let part1_diff = count_squares_in(simd, (*row1, *bitmask1_vec), (*row2, *bitmask2_vec));
+        let part1_diff = count_squares_in(simd, (row1, bitmask1_vec), (row2, bitmask2_vec));
         count_vec += part1_diff;
 
         for step in 1..distance {
@@ -61,22 +85,22 @@ fn part2_simd<S: Simd>(simd: S, coords: &BTreeSet<Coordinate>) -> u64 {
             let row3 = row1 + step;
             let row4 = row2 - step;
 
-            let Some(bitmask3_vec) = bitmask_vecs.get(&row3) else {
+            let Some(bitmask3_vec) = bitmask_vecs[usize::from(row3)] else {
                 continue;
             };
 
-            let Some(bitmask4_vec) = bitmask_vecs.get(&row4) else {
+            let Some(bitmask4_vec) = bitmask_vecs[usize::from(row4)] else {
                 continue;
             };
 
-            let mut adjusted_bitmask1_vec = *bitmask1_vec;
+            let mut adjusted_bitmask1_vec = bitmask1_vec;
             shift_vec_right(simd, &mut adjusted_bitmask1_vec, stride.into());
 
-            let mut adjusted_bitmask2_vec = *bitmask2_vec;
+            let mut adjusted_bitmask2_vec = bitmask2_vec;
             shift_vec_left(simd, &mut adjusted_bitmask2_vec, stride.into());
 
-            let check_bitmask1_vec = adjusted_bitmask1_vec & *bitmask3_vec;
-            let check_bitmask2_vec = adjusted_bitmask2_vec & *bitmask4_vec;
+            let check_bitmask1_vec = adjusted_bitmask1_vec & bitmask3_vec;
+            let check_bitmask2_vec = adjusted_bitmask2_vec & bitmask4_vec;
 
             let mut res = check_bitmask2_vec;
             shift_vec_right(simd, &mut res, distance.into());
@@ -95,11 +119,6 @@ fn count_squares_in<S: Simd>(
     (row2, bitmask2_vec): (u16, u64x4<S>),
 ) -> u64x4<S> {
     let combined_bitmasks = bitmask1_vec & bitmask2_vec;
-    let num_ones = combined_bitmasks.count_ones().reduce_sum();
-    if num_ones <= 1 {
-        return u64x4::splat(simd, 0);
-    }
-
     let distance = row1.abs_diff(row2);
     let mut check_mask = combined_bitmasks;
     shift_vec_left(simd, &mut check_mask, distance.into());
@@ -139,86 +158,52 @@ fn row_bitmask_vecs<S: Simd>(
     })
 }
 
-fn shift_vec_left<S: Simd>(simd: S, vec: &mut u64x4<S>, offset: usize) {
+#[inline(always)]
+fn shift_vec_left<S: Simd>(simd: S, vec: &mut u64x4<S>, offset: u32) {
     if offset >= 64 * 4 {
         *vec = u64x4::splat(simd, 0);
 
         return;
     }
 
-    let slice = vec.as_mut_slice();
-    let mut out: [u64; 4] = slice.try_into().expect("exactly four long");
-    for (idx, _item) in slice.iter().enumerate() {
-        let mut remaining_offset = offset;
-        for step_idx in (0..=idx).rev() {
-            let step_offset = remaining_offset.min(64);
-            remaining_offset -= step_offset;
+    *vec = match offset / 64 {
+        0 => *vec,
+        1 => vec.slide::<1>(u64x4::splat(simd, 0)),
+        2 => vec.slide::<2>(u64x4::splat(simd, 0)),
+        3 => vec.slide::<3>(u64x4::splat(simd, 0)),
+        _ => unreachable!(),
+    };
 
-            if step_idx > 0 {
-                let lost_bit_mask = if step_offset == 64 {
-                    !0
-                } else {
-                    !(!0 >> step_offset)
-                };
-
-                let lost_bits = out[step_idx] & lost_bit_mask;
-                out[step_idx - 1] |= if step_offset == 0 {
-                    lost_bits
-                } else {
-                    lost_bits >> (64 - step_offset)
-                };
-            }
-
-            out[step_idx] = if step_offset == 64 {
-                0
-            } else {
-                out[step_idx] << step_offset
-            };
-        }
-    }
-
-    slice.swap_with_slice(&mut out);
+    let offset = offset % 64;
+    // Stupid trick: shifting by 64 is architecture defined (when offset == 0), so we break it into
+    // two shifts.
+    let lost_candidate_bits_vec = (*vec >> 1) >> (63 - offset);
+    let lost_bits_vec = lost_candidate_bits_vec.slide::<1>(u64x4::splat(simd, 0));
+    *vec = (*vec << offset) | lost_bits_vec;
 }
 
-fn shift_vec_right<S: Simd>(simd: S, vec: &mut u64x4<S>, offset: usize) {
+#[inline(always)]
+fn shift_vec_right<S: Simd>(simd: S, vec: &mut u64x4<S>, offset: u32) {
     if offset >= 64 * 4 {
         *vec = u64x4::splat(simd, 0);
 
         return;
     }
 
-    let slice = vec.as_mut_slice();
-    let mut out: [u64; 4] = slice.try_into().expect("exactly four long");
-    for (idx, _item) in slice.iter().enumerate().rev() {
-        let mut remaining_offset = offset;
-        for step_idx in idx..4 {
-            let step_offset = remaining_offset.min(64);
-            remaining_offset -= step_offset;
+    *vec = match offset / 64 {
+        0 => *vec,
+        1 => u64x4::splat(simd, 0).slide::<3>(*vec),
+        2 => u64x4::splat(simd, 0).slide::<2>(*vec),
+        3 => u64x4::splat(simd, 0).slide::<1>(*vec),
+        _ => unreachable!(),
+    };
 
-            if step_idx < 3 {
-                let lost_bit_mask = if step_offset == 64 {
-                    !0
-                } else {
-                    !(!0 << step_offset)
-                };
-
-                let lost_bits = out[step_idx] & lost_bit_mask;
-                out[step_idx + 1] |= if step_offset == 0 {
-                    lost_bits
-                } else {
-                    lost_bits << (64 - step_offset)
-                };
-            }
-
-            out[step_idx] = if step_offset == 64 {
-                0
-            } else {
-                out[step_idx] >> step_offset
-            };
-        }
-    }
-
-    slice.swap_with_slice(&mut out);
+    let offset = offset % 64;
+    // Stupid trick: shifting by 64 is architecture defined (when offset == 0), so we break it into
+    // two shifts.
+    let lost_candidate_bits_vec = (*vec << 1) << (63 - offset);
+    let lost_bits_vec = u64x4::splat(simd, 0).slide::<3>(lost_candidate_bits_vec);
+    *vec = (*vec >> offset) | lost_bits_vec;
 }
 
 fn parse_input<R: Read>(input_file: R) -> anyhow::Result<BTreeSet<Coordinate>> {
