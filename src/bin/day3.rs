@@ -65,6 +65,8 @@ fn part2_simd<S: Simd>(simd: S, coords: &BTreeSet<Coordinate>) -> u64 {
         .filter_map(|(idx, maybe_bitmask)| {
             maybe_bitmask.map(|bitmask| {
                 (
+                    // Technically there's an off by one here but if someone has u16+1 elements, oh
+                    // well :)
                     u16::try_from(idx).expect("guaranteed by max_row being u16"),
                     bitmask,
                 )
