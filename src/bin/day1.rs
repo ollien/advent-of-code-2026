@@ -10,28 +10,25 @@ use anyhow::Context;
 use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch};
 
 fn main() -> anyhow::Result<()> {
-    let input_file = advent_of_code_2026::init().context("init")?;
-    let input = read_input(input_file).context("read input")?;
-    part1(&input);
-    part2(&input);
+    let run_info = advent_of_code_2026::init().context("init")?;
+    let input = read_input(&run_info.file).context("read input")?;
+    advent_of_code_2026::run(run_info, input.as_ref(), part1, part2);
 
     Ok(())
 }
 
-fn part1(numbers: &[u32]) {
+fn part1(numbers: &[u32]) -> u32 {
     let mut freqs = build_heap(numbers, convert::identity);
     let iter = iter::from_fn(|| freqs.pop()).map(|pair| pair.1);
-    let res = top_3(iter);
 
-    println!("Part 1: {res}");
+    top_3(iter)
 }
 
-fn part2(numbers: &[u32]) {
+fn part2(numbers: &[u32]) -> u32 {
     let mut freqs = build_heap(numbers, Reverse);
     let iter = iter::from_fn(|| freqs.pop()).map(|pair| pair.1);
-    let res = top_3(iter);
 
-    println!("Part 2: {res}");
+    top_3(iter)
 }
 
 fn top_3<I: IntoIterator<Item = u32>>(into_iter: I) -> u32 {

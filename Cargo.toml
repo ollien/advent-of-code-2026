@@ -8,6 +8,7 @@ anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = "4.6.10"
 clap_derive = "4.6.9"
+criterion = "0.8.2"
 fearless_simd = "1.3.0"
 itertools = "0.15.0"
 strum = { version = "0.28.0", features = ["derive", "strum_macros"] }

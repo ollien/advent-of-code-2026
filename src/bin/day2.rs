@@ -50,11 +50,9 @@ impl Waypoint {
 }
 
 fn main() -> anyhow::Result<()> {
-    let input_file = advent_of_code_2026::init().context("open input")?;
-    let input = read_input(&input_file).context("read input")?;
-
-    println!("Part 1: {}", part1(&input));
-    println!("Part 2: {}", part2(&input));
+    let run_info = advent_of_code_2026::init().context("open input")?;
+    let input = read_input(&run_info.file).context("read input")?;
+    advent_of_code_2026::run(run_info, input.as_ref(), part1, part2);
 
     Ok(())
 }
