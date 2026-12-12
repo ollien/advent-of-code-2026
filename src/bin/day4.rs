@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     fmt::{self, Display, Formatter},
     io::{BufRead, BufReader, Read},
     ops::Index,
@@ -7,29 +6,38 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use strum::{EnumIter, IntoEnumIterator};
+use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x32};
+use strum::EnumIter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, strum::Display)]
 #[repr(u8)]
 enum Color {
-    Red = 1,
-    Orange = 2,
-    Yellow = 3,
-    Green = 4,
-    Blue = 5,
-    Violet = 6,
+    Red = 1 << 0,
+    Orange = 1 << 1,
+    Yellow = 1 << 2,
+    Green = 1 << 3,
+    Blue = 1 << 4,
+    Violet = 1 << 5,
 }
 
 #[derive(Debug, Clone)]
 struct Barcode(Vec<Option<Color>>);
 
 impl Barcode {
+    #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Option<Color>> + Clone {
         self.0.iter()
+    }
+
+    #[must_use]
+    pub fn to_bytes(&self, default: u8) -> Vec<u8> {
+        self.iter()
+            .map(|item| item.map(|c| c as u8).unwrap_or(default))
+            .collect()
     }
 }
 
@@ -101,9 +109,23 @@ fn part2(input: &[Barcode]) -> usize {
 }
 
 fn solve_barcode(barcode: &Barcode) -> anyhow::Result<usize> {
+    dispatch!(Level::new(), simd => solve_barcode_simd(simd, barcode))
+}
+
+fn solve_barcode_simd<S: Simd>(simd: S, barcode: &Barcode) -> anyhow::Result<usize> {
+    let barcode_bytes = barcode.to_bytes(0xFF);
+    let mut res_vec_scratch = Vec::with_capacity(barcode.len().div_ceil(32));
     for chunk_size in 1..=barcode.len() {
-        let chunk = barcode.iter().copied().take(chunk_size).collect::<Vec<_>>();
-        if chunk_matches(barcode, chunk) {
+        let chunk_bytes = &barcode_bytes[..chunk_size];
+
+        res_vec_scratch.clear();
+        res_vec_scratch.extend(
+            chunk_bytes
+                .chunks(32)
+                .map(|chunk| padded_chunk_simd(simd, chunk)),
+        );
+
+        if chunk_matches_simd(simd, &barcode_bytes, chunk_size, &mut res_vec_scratch) {
             return Ok(chunk_size);
         }
     }
@@ -111,25 +133,36 @@ fn solve_barcode(barcode: &Barcode) -> anyhow::Result<usize> {
     Err(anyhow!("no solution found"))
 }
 
-fn chunk_matches(barcode: &Barcode, mut chunk: Vec<Option<Color>>) -> bool {
-    for (barcode_idx, barcode_item) in barcode.iter().enumerate() {
-        let chunk_idx = barcode_idx % chunk.len();
-        let chunk_item = chunk[chunk_idx];
-        let matches = match (chunk_item, *barcode_item) {
-            (Some(a), Some(b)) => a == b,
-            (Some(_a), None) => true,
-            (None, None) => true,
-            (None, Some(b)) => {
-                chunk[chunk_idx] = Some(b);
-                true
+fn chunk_matches_simd<S: Simd>(
+    simd: S,
+    barcode_bytes: &[u8],
+    chunk_size: usize,
+    res_vecs: &mut [u8x32<S>],
+) -> bool {
+    let zero_vec = u8x32::splat(simd, 0x00);
+    // Don't need to compare with the already existing res_vecs, so skip the first one
+    for items in barcode_bytes.chunks(chunk_size).skip(1) {
+        for (vec_window, res_vec) in items.chunks(32).zip(res_vecs.iter_mut()) {
+            let barcode_chunk_vec = padded_chunk_simd(simd, vec_window);
+            *res_vec &= barcode_chunk_vec;
+
+            if res_vec.simd_eq(zero_vec).to_bitmask() != 0 {
+                return false;
             }
-        };
-        if !matches {
-            return false;
         }
     }
 
     true
+}
+
+fn padded_chunk_simd<S: Simd>(simd: S, chunk: &[u8]) -> u8x32<S> {
+    if chunk.len() == 32 {
+        return u8x32::from_slice(simd, chunk);
+    }
+
+    let mut padded_barcode_chunk: [u8; 32] = [0x7F; 32];
+    padded_barcode_chunk[..chunk.len()].copy_from_slice(chunk);
+    u8x32::from_slice(simd, &padded_barcode_chunk)
 }
 
 fn read_input<R: Read>(input: R) -> anyhow::Result<Vec<Barcode>> {
