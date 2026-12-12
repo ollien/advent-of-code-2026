@@ -13,6 +13,7 @@ dependencies = [
  "criterion",
  "fearless_simd",
  "itertools 0.15.0",
+ "regex",
  "strum",
 ]
 
