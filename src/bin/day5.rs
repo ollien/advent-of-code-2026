@@ -208,14 +208,15 @@ fn press_octal_simd<S: Simd>(simd: S, vec: u32x16<S>) -> u32x16<S> {
     let max_value = *vec.as_slice().iter().max().expect("slice has length 16");
 
     let mut res = u32x16::splat(simd, 0);
-    let mut cursors = vec;
     let mut max_cursor = max_value;
     let mut offset = 0;
     while max_cursor > 0 {
-        res += 10_u32.pow(offset) * (cursors & 7);
+        // Divide by 8 repeatedly (if we do this here instead of mutably like max_cursor the CPU has
+        // no dependency on this value)
+        let cursors = vec >> (3 * offset);
 
-        // Divide by 8
-        cursors >>= 3;
+        // & 7 is a "mod 8"
+        res += 10_u32.pow(offset) * (cursors & 7);
 
         max_cursor /= 8;
         offset += 1;
