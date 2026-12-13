@@ -126,27 +126,17 @@ fn solve_simd<S: Simd>(simd: S, buttons: &[Button], max_depth: Option<usize>) ->
     while !to_visit.is_empty() {
         let chunk_size = to_visit.len().min(16);
 
-        let visit_scratch: [Option<Visit>; 16] = {
-            let mut chunk_iter = to_visit.drain(..chunk_size);
-            array::from_fn(|_| chunk_iter.next())
-        };
-
-        let visits = visit_scratch.iter().filter_map(|maybe_visit| {
-            maybe_visit.filter(|visit| {
-                max_depth
-                    .map(|depth| visit.num_pushes < depth)
-                    .unwrap_or(true)
-            })
-        });
-
         // This can't be zipped really because we want it to be convertible to a slice, but their
         // indexes are 1:1 with each other.
         let mut num_pushes = [0_usize; 16];
         let mut chunk = [0_u32; 16];
-        for (i, visit) in visits.enumerate() {
-            debug_assert!(visit.value <= MAX_VALUE.into());
-            // This won't truncate because value must be < 10k by the press contract
-            seen_values[visit.value as usize] = true;
+        for (i, visit) in to_visit.drain(..chunk_size).enumerate() {
+            if let Some(depth) = max_depth
+                && visit.num_pushes >= depth
+            {
+                continue;
+            }
+
             chunk[i] = visit.value;
             num_pushes[i] = visit.num_pushes;
         }
