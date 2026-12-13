@@ -25,7 +25,7 @@ pub fn init() -> anyhow::Result<RunInfo> {
     Ok(RunInfo { file, args })
 }
 
-pub fn run<T, P1, P2, P1R, P2R>(info: RunInfo, input: T, part1: P1, part2: P2)
+pub fn run<T, P1, P2, P1R, P2R>(info: &RunInfo, input: T, part1: P1, part2: P2)
 where
     T: Copy,
     P1: Fn(T) -> P1R,

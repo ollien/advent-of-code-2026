@@ -103,7 +103,7 @@ fn main() -> anyhow::Result<()> {
     let run_info = advent_of_code_2026::init().context("init")?;
     let buttons = parse_input(&run_info.file).context("parse")?;
 
-    advent_of_code_2026::run(run_info, buttons.as_ref(), part1, part2);
+    advent_of_code_2026::run(&run_info, buttons.as_ref(), part1, part2);
 
     Ok(())
 }

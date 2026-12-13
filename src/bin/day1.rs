@@ -12,7 +12,7 @@ use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch};
 fn main() -> anyhow::Result<()> {
     let run_info = advent_of_code_2026::init().context("init")?;
     let input = read_input(&run_info.file).context("read input")?;
-    advent_of_code_2026::run(run_info, input.as_ref(), part1, part2);
+    advent_of_code_2026::run(&run_info, input.as_ref(), part1, part2);
 
     Ok(())
 }
