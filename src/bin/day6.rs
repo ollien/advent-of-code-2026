@@ -2,7 +2,7 @@ use core::fmt;
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u16x32};
 use regex::regex;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::{BufRead, BufReader, Read},
 };
@@ -27,8 +27,8 @@ enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node {
     id: u16,
-    row: usize,
-    col: usize,
+    a_coord: usize,
+    b_coord: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,8 +114,8 @@ impl DirectedGraph {
                     .enumerate()
                     .map(|(col_idx, id)| Node {
                         id: *id,
-                        row: row_idx,
-                        col: col_idx,
+                        a_coord: row_idx,
+                        b_coord: col_idx,
                     })
                     .collect()
             })
@@ -124,31 +124,31 @@ impl DirectedGraph {
         Ok(Self { nodes })
     }
     pub fn get(&self, node: Node) -> DirectedEdges {
-        let above = if node.row == 0 {
+        let above = if node.a_coord == 0 {
             None
         } else {
             self.nodes
-                .get(node.row - 1)
-                .and_then(|row| row.get(node.col))
+                .get(node.a_coord - 1)
+                .and_then(|row| row.get(node.b_coord))
         };
 
         let below = self
             .nodes
-            .get(node.row + 1)
-            .and_then(|row| row.get(node.col));
+            .get(node.a_coord + 1)
+            .and_then(|row| row.get(node.b_coord));
 
-        let left = if node.col == 0 {
+        let left = if node.b_coord == 0 {
             None
         } else {
             self.nodes
-                .get(node.row)
-                .and_then(|row| row.get(node.col - 1))
+                .get(node.a_coord)
+                .and_then(|row| row.get(node.b_coord - 1))
         };
 
         let right = self
             .nodes
-            .get(node.row)
-            .and_then(|row| row.get(node.col + 1));
+            .get(node.a_coord)
+            .and_then(|row| row.get(node.b_coord + 1));
 
         DirectedEdges {
             a_positive: right.copied(),
@@ -219,8 +219,7 @@ fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
 
     let node1 = graph.node_for_id(1).expect("2026 must be in input");
     let node2026 = graph.node_for_id(2026).expect("2026 must be in input");
-    let displacement = shortest_displacement_between(&graph, node1, node2026)
-        .expect("path must exist between 1 and 2026");
+    let displacement = displacement_between(node1, node2026);
 
     let transformed_displacement = transform.transform(displacement);
     let position2026 = (
@@ -390,14 +389,9 @@ fn determine_part2_transform(graph: &DirectedGraph) -> anyhow::Result<Transforma
     let node2 = graph.node_for_id(2).expect("node 2 must be in input");
     let node3 = graph.node_for_id(3).expect("node 3 must be in input");
 
-    let node1_node2_displacement = shortest_displacement_between(graph, node1, node2)
-        .expect("nodes 1 and 2 must be connected");
-
-    let node1_node3_displacement = shortest_displacement_between(graph, node1, node3)
-        .expect("nodes 1 and 3 must be connected");
-
-    let node2_node3_displacement = shortest_displacement_between(graph, node2, node3)
-        .expect("nodes 2 and 3 must be connected");
+    let node1_node2_displacement = displacement_between(node1, node2);
+    let node1_node3_displacement = displacement_between(node1, node3);
+    let node2_node3_displacement = displacement_between(node2, node3);
 
     let expected_node1_node2_displacement = displacement(NODE_1_LOCATION, NODE_2_LOCATION);
     let expected_node1_node3_displacement = displacement(NODE_1_LOCATION, NODE_3_LOCATION);
@@ -419,35 +413,18 @@ fn determine_part2_transform(graph: &DirectedGraph) -> anyhow::Result<Transforma
     Err(anyhow!("no possible transformation"))
 }
 
-fn shortest_displacement_between(
-    graph: &DirectedGraph,
-    start: Node,
-    end: Node,
-) -> Option<(i64, i64)> {
-    let mut to_visit = VecDeque::from([(start, (0, 0))]);
-    let mut visited = BTreeSet::new();
-    while let Some((visiting, (a_distance, b_distance))) = to_visit.pop_front() {
-        if visiting == end {
-            return Some((a_distance, b_distance));
-        }
+fn displacement_between(start: Node, end: Node) -> (i64, i64) {
+    // All the values are like < 10,000 but let's be sure of that
 
-        for (direction, neighbor) in graph.get(visiting).iter() {
-            if !visited.insert(neighbor) {
-                continue;
-            }
+    assert!(start.a_coord < i64::MAX as usize);
+    assert!(start.b_coord < i64::MAX as usize);
+    assert!(end.a_coord < i64::MAX as usize);
+    assert!(end.b_coord < i64::MAX as usize);
 
-            let new_distance = match direction {
-                Direction::APositive => (a_distance + 1, b_distance),
-                Direction::ANegative => (a_distance - 1, b_distance),
-                Direction::BPositive => (a_distance, b_distance + 1),
-                Direction::BNegative => (a_distance, b_distance - 1),
-            };
-
-            to_visit.push_back((neighbor, new_distance));
-        }
-    }
-
-    None
+    (
+        end.a_coord as i64 - start.a_coord as i64,
+        end.b_coord as i64 - start.b_coord as i64,
+    )
 }
 
 fn displacement(coords1: (i64, i64), coords2: (i64, i64)) -> (i64, i64) {
