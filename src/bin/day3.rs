@@ -14,7 +14,7 @@ struct Coordinate {
 }
 
 fn main() -> anyhow::Result<()> {
-    let run_info = advent_of_code_2026::init().context("init")?;
+    let run_info = advent_of_code_2026::init!().context("init")?;
     let coords = parse_input(&run_info.file).context("parse input")?;
     advent_of_code_2026::run(&run_info, &coords, part1, part2);
 
