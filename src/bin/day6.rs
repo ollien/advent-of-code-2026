@@ -1,4 +1,5 @@
 use core::fmt;
+use fearless_simd::{Level, Simd, SimdBase, dispatch, u16x32};
 use regex::regex;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -24,37 +25,23 @@ enum Direction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Node {
-    Edge(u16),
-    Corner(u16),
-    Interior(u16),
+struct Node {
+    id: u16,
+    row: usize,
+    col: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 struct DirectedGraph {
-    nodes: BTreeMap<Node, DirectedEdges>,
+    nodes: Vec<Vec<Node>>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct DirectedEdges(BTreeMap<Direction, Node>);
-
-#[derive(Debug, Clone)]
-struct DirectedGraphBuilder<'a> {
-    undirected_adjacencies: &'a BTreeMap<u16, BTreeSet<u16>>,
-    building: DirectedGraph,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct VisitingPair {
-    parent: Node,
-    a: Visiting,
-    b: Visiting,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Visiting {
-    node: Node,
-    from_direction: Direction,
+struct DirectedEdges {
+    a_positive: Option<Node>,
+    a_negative: Option<Node>,
+    b_positive: Option<Node>,
+    b_negative: Option<Node>,
 }
 
 #[derive(Debug, Clone, Copy, strum::EnumIter)]
@@ -70,15 +57,6 @@ enum Transformation {
 }
 
 impl Direction {
-    pub fn opposite(self) -> Self {
-        match self {
-            Direction::APositive => Direction::ANegative,
-            Direction::ANegative => Direction::APositive,
-            Direction::BPositive => Direction::BNegative,
-            Direction::BNegative => Direction::BPositive,
-        }
-    }
-
     pub fn switch_axis(self) -> Self {
         match self {
             Direction::APositive => Direction::BPositive,
@@ -100,158 +78,90 @@ impl Display for Direction {
     }
 }
 
-impl Node {
-    pub fn new(id: u16, neighbor_count: usize) -> anyhow::Result<Self> {
-        match neighbor_count {
-            3 => Ok(Self::Edge(id)),
-            2 => Ok(Self::Corner(id)),
-            4 => Ok(Self::Interior(id)),
-            _ => Err(anyhow!("Node cannot have {neighbor_count} neighbors")),
-        }
-    }
-
-    pub fn num_neighbors(self) -> usize {
-        match self {
-            Self::Edge(_id) => 3,
-            Self::Corner(_iad) => 2,
-            Self::Interior(_id) => 4,
-        }
-    }
-
-    pub fn id(self) -> u16 {
-        match self {
-            Self::Edge(id) => id,
-            Self::Corner(id) => id,
-            Self::Interior(id) => id,
-        }
-    }
-}
-
-impl<'a> DirectedGraphBuilder<'a> {
-    pub fn new(graph: &'a BTreeMap<u16, BTreeSet<u16>>) -> Self {
-        Self {
-            undirected_adjacencies: graph,
-            building: DirectedGraph {
-                nodes: BTreeMap::new(),
-            },
-        }
-    }
-
-    pub fn base_graph(&self) -> &'a BTreeMap<u16, BTreeSet<u16>> {
-        self.undirected_adjacencies
-    }
-
-    pub fn add_node(&mut self, id: u16) -> anyhow::Result<Node> {
-        let neighbors = self
-            .undirected_adjacencies
-            .get(&id)
-            .ok_or_else(|| anyhow!("Node '{id}' is not known"))?;
-
-        let node = Node::new(id, neighbors.len())?;
-        self.building.nodes.entry(node).or_default();
-
-        Ok(node)
-    }
-
-    pub fn add_edge(
-        &mut self,
-        node1: Node,
-        node2: Node,
-        direction: Direction,
-    ) -> anyhow::Result<()> {
-        self.ensure_adjacent(node1, node2)?;
-
-        let Some(node1_slot) = self.building.nodes.get_mut(&node1) else {
-            return Err(anyhow!("unknown 'from' node {}", node1.id()));
-        };
-
-        node1_slot.insert(node2, direction)?;
-
-        let Some(node2_slot) = self.building.nodes.get_mut(&node2) else {
-            self.building.nodes.remove(&node1);
-
-            return Err(anyhow!("unknown 'to' node {}", node2.id()));
-        };
-
-        node2_slot.insert(node1, direction.opposite())?;
-
-        Ok(())
-    }
-
-    pub fn complete(self) -> anyhow::Result<DirectedGraph> {
-        for (node, edges) in self.building.nodes.iter() {
-            if node.num_neighbors() != edges.len() {
-                return Err(anyhow!(
-                    "Node {} should have {} neighbors, but {} are resolved",
-                    node.id(),
-                    node.num_neighbors(),
-                    edges.len()
-                ));
-            }
-        }
-
-        Ok(self.building)
-    }
-
-    fn ensure_adjacent(&self, node1: Node, node2: Node) -> anyhow::Result<()> {
-        let Some(node1_neighbors) = self.undirected_adjacencies.get(&node1.id()) else {
-            return Err(anyhow!("'from' node {} is not known", node1.id()));
-        };
-
-        node1_neighbors
-            .iter()
-            .find(|id| **id == node2.id())
-            .ok_or_else(|| anyhow!("nodes {} and {} are not neighbors", node1.id(), node2.id()))
-            .map(|_id| ())
-    }
-}
-
 impl DirectedEdges {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn insert(&mut self, neighbor: Node, direction: Direction) -> anyhow::Result<()> {
-        self.0
-            .insert(direction, neighbor)
-            .filter(|replacement| *replacement != neighbor)
-            .map_or(Ok(()), |replacement| {
-                Err(anyhow!(
-                    "Adding an edge to {} in {} replaced {}",
-                    neighbor.id(),
-                    direction,
-                    replacement.id()
-                ))
-            })
-    }
-
     pub fn in_direction(&self, direction: Direction) -> Option<Node> {
-        self.0.get(&direction).copied()
+        match direction {
+            Direction::APositive => self.a_positive,
+            Direction::ANegative => self.a_negative,
+            Direction::BPositive => self.b_positive,
+            Direction::BNegative => self.b_negative,
+        }
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Direction, &Node)> {
-        self.0.iter()
+    pub fn iter(&self) -> impl Iterator<Item = (Direction, Node)> {
+        [
+            (Direction::APositive, self.a_positive),
+            (Direction::ANegative, self.a_negative),
+            (Direction::BPositive, self.b_positive),
+            (Direction::BNegative, self.b_negative),
+        ]
+        .into_iter()
+        .filter_map(|(direction, maybe_node)| maybe_node.map(|node| (direction, node)))
     }
 }
 
 impl DirectedGraph {
-    pub fn get(&self, node: Node) -> Option<&DirectedEdges> {
-        self.nodes.get(&node)
+    pub fn new(rows: &[Vec<u16>]) -> anyhow::Result<Self> {
+        if rows.iter().any(|row| row.len() != rows.len()) {
+            return Err(anyhow!("Graph must be square"));
+        }
+
+        let nodes = rows
+            .iter()
+            .enumerate()
+            .map(|(row_idx, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(col_idx, id)| Node {
+                        id: *id,
+                        row: row_idx,
+                        col: col_idx,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        Ok(Self { nodes })
+    }
+    pub fn get(&self, node: Node) -> DirectedEdges {
+        let above = if node.row == 0 {
+            None
+        } else {
+            self.nodes
+                .get(node.row - 1)
+                .and_then(|row| row.get(node.col))
+        };
+
+        let below = self
+            .nodes
+            .get(node.row + 1)
+            .and_then(|row| row.get(node.col));
+
+        let left = if node.col == 0 {
+            None
+        } else {
+            self.nodes
+                .get(node.row)
+                .and_then(|row| row.get(node.col - 1))
+        };
+
+        let right = self
+            .nodes
+            .get(node.row)
+            .and_then(|row| row.get(node.col + 1));
+
+        DirectedEdges {
+            a_positive: right.copied(),
+            a_negative: left.copied(),
+            b_positive: below.copied(),
+            b_negative: above.copied(),
+        }
     }
 
     pub fn node_for_id(&self, id: u16) -> Option<Node> {
-        self.nodes.keys().find(|node| node.id() == id).copied()
-    }
-
-    #[allow(unused)]
-    pub fn print_dot(&self) {
-        println!("digraph G {{");
-        for (node, edges) in self.nodes.iter() {
-            for (direction, end) in edges.iter() {
-                println!(r#"{} -> {} [label="{}"]"#, node.id(), end.id(), direction);
-            }
-        }
-        println!("}}");
+        self.nodes
+            .iter()
+            .find_map(|row| row.iter().copied().find(|node| node.id == id))
     }
 }
 
@@ -285,16 +195,15 @@ fn part1(input: &BTreeMap<u16, BTreeSet<u16>>) -> u16 {
         .find_map(|(key, neighbors)| (neighbors.len() == 2).then_some(key))
         .expect("input must have at least one corner");
 
-    let mut graph_builder = DirectedGraphBuilder::new(input);
-    let start_node = graph_builder
-        .add_node(*start)
-        .expect("start edge is be known");
+    let graph = build_directed_graph(input, *start).expect("should be able to build graph");
 
-    let graph =
-        build_directed_graph(start_node, graph_builder).expect("should be able to build graph");
+    let start_node = graph
+        .node_for_id(*start)
+        .expect("start node should be in graph");
+
     let middle_node = find_middle(&graph, start_node).expect("should be able to find middle");
 
-    middle_node.id()
+    middle_node.id
 }
 
 fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
@@ -303,13 +212,7 @@ fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
         .find_map(|(key, neighbors)| (neighbors.len() == 2).then_some(key))
         .expect("input must have at least one corner");
 
-    let mut graph_builder = DirectedGraphBuilder::new(input);
-    let start_node = graph_builder
-        .add_node(*start)
-        .expect("start edge is be known");
-
-    let graph =
-        build_directed_graph(start_node, graph_builder).expect("should be able to build graph");
+    let graph = build_directed_graph(input, *start).expect("should be able to build graph");
 
     let transform = determine_part2_transform(&graph)
         .expect("input must have valid tranformation to coordinates");
@@ -317,7 +220,6 @@ fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
     let node1 = graph.node_for_id(1).expect("2026 must be in input");
     let node2026 = graph.node_for_id(2026).expect("2026 must be in input");
     let displacement = shortest_displacement_between(&graph, node1, node2026)
-        .expect("start and end nodes are in graph")
         .expect("path must exist between 1 and 2026");
 
     let transformed_displacement = transform.transform(displacement);
@@ -329,154 +231,129 @@ fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
     format!("{},{}", position2026.0, position2026.1)
 }
 
-fn build_directed_graph<'a>(
-    start: Node,
-    mut builder: DirectedGraphBuilder<'a>,
+fn build_directed_graph(
+    graph: &BTreeMap<u16, BTreeSet<u16>>,
+    start: u16,
 ) -> anyhow::Result<DirectedGraph> {
-    let Node::Corner(_start_id) = start else {
-        return Err(anyhow!("Starting node must be corner"));
-    };
+    let level = Level::new();
+    dispatch!(level, simd => build_directed_graph_simd(simd, graph, start))
+}
 
-    let mut start_neighbors = builder
-        .base_graph()
-        .get(&start.id())
-        .ok_or_else(|| anyhow!("Starting node '{} has no known neighbors'", start.id()))
-        .context("fetch start neighbors")?
-        .iter();
+fn build_directed_graph_simd<S: Simd>(
+    simd: S,
+    graph: &BTreeMap<u16, BTreeSet<u16>>,
+    start: u16,
+) -> anyhow::Result<DirectedGraph> {
+    let edge = trace_edge(graph, start).context("trace edge")?;
+    debug_assert!(edge.len() < 64, "solution assumes we can use two u16x32s");
 
-    let start_neighbor1_id = start_neighbors
-        .next()
-        .expect("start node is corner and must have two neighbors");
+    let edge_len = edge.len();
 
-    let start_neighbor1 = builder
-        .add_node(*start_neighbor1_id)
-        .context("add start neighbor 1")?;
+    let mut rows = vec![vec![0; edge_len]; edge_len.strict_add(1)];
 
-    let start_neighbor2_id = start_neighbors
-        .next()
-        .expect("start node is corner and must have two neighbors");
+    // Zero row is used for convenience when we xor rows
+    rows[0] = vec![0; edge_len];
+    rows[1] = edge;
 
-    let start_neighbor2 = builder
-        .add_node(*start_neighbor2_id)
-        .context("add start neighbor 2")?;
+    // Poor man's .windows(3) so we can mutate
+    for chunk_idx in 0..edge_len.strict_add(1).saturating_sub(2) {
+        let [row1, row2, out_row] = rows
+            .get_disjoint_mut([chunk_idx, chunk_idx + 1, chunk_idx + 2])
+            .expect("iterating in windows of 3 must have 3 elements");
 
-    // Directions are arbitrary, they just must be perpendicular
-    builder
-        .add_edge(start, start_neighbor1, Direction::APositive)
-        .context("add start neighbor 1 edge")?;
-    builder
-        .add_edge(start, start_neighbor2, Direction::BPositive)
-        .context("add start neighbor 2 edge")?;
+        let mut known_neighbors = vec![0; edge_len];
+        let mut all_neighbors = vec![0; edge_len];
+        for (i, (row1_item, row2_item)) in row1.iter().zip(row2.iter()).enumerate() {
+            for neighbor in &graph[row2_item] {
+                all_neighbors[i] ^= neighbor;
+            }
 
-    // Same as above, directions must match
-    let mut to_visit = VecDeque::from([VisitingPair {
-        parent: start,
-        a: Visiting {
-            node: start_neighbor1,
-            from_direction: Direction::APositive,
-        },
-        b: Visiting {
-            node: start_neighbor2,
-            from_direction: Direction::BPositive,
-        },
-    }]);
+            known_neighbors[i] = *row1_item;
+            if i > 0
+                && let Some(neighbor_before) = row2.get(i - 1)
+            {
+                known_neighbors[i] ^= neighbor_before;
+            }
 
-    let mut visited = BTreeSet::from([start.id(), start_neighbor1.id(), start_neighbor2.id()]);
-    while let Some(visiting) = to_visit.pop_front() {
-        let visiting1 = visiting.a;
-        let visiting2 = visiting.b;
+            if let Some(neighbor_after) = row2.get(i + 1) {
+                known_neighbors[i] ^= neighbor_after;
+            }
+        }
 
-        let visiting1_neighbors = builder
-            .base_graph()
-            .get(&visiting1.node.id())
-            .ok_or_else(|| anyhow!("No known neighbors for node '{}'", visiting1.node.id()))
-            .context("visiting1 neighbors")?;
+        let resolve_neighbors_iter = all_neighbors
+            .chunks(32)
+            .zip(known_neighbors.chunks(32))
+            .enumerate();
 
-        let visiting2_neighbors = builder
-            .base_graph()
-            .get(&visiting2.node.id())
-            .ok_or_else(|| anyhow!("No known neighbors for node '{}'", visiting2.node.id()))
-            .context("visiting2 neighbors")?;
+        for (i, (all_neighbors_chunk, known_neighbors_chunk)) in resolve_neighbors_iter {
+            let all_neighbors_chunk_vec = build_chunk_vec(simd, all_neighbors_chunk);
+            let known_neighbors_chunk_vec = build_chunk_vec(simd, known_neighbors_chunk);
 
-        let common_neighbor_id = {
-            let mut common_neighbor_iter = visiting1_neighbors
-                .intersection(visiting2_neighbors)
-                .filter(|id| **id != visiting.parent.id());
-
-            let common_neighbor_id = common_neighbor_iter
-                .next()
-                .expect("must have a common neighbor");
-
-            debug_assert!(
-                common_neighbor_iter.next().is_none(),
-                "must have exactly one common neighbor"
-            );
-
-            common_neighbor_id
-        };
-
-        let common_neighbor = builder
-            .add_node(*common_neighbor_id)
-            .context("add common neighbor node")?;
-
-        visited.insert(*common_neighbor_id);
-
-        for (visiting, visiting_neighbors) in [
-            (visiting1, visiting1_neighbors),
-            (visiting2, visiting2_neighbors),
-        ] {
-            let common_neighbor_direction = visiting.from_direction.switch_axis();
-
-            builder
-                .add_edge(visiting.node, common_neighbor, common_neighbor_direction)
-                .context("add visiting edge")?;
-
-            for neighbor_id in visiting_neighbors {
-                if !visited.insert(*neighbor_id) {
-                    continue;
+            // After finding all the "known" neighbors, and all the neighbors total, whichever is
+            // missing must be the neighbor we don't have yet.
+            let resolved = all_neighbors_chunk_vec ^ known_neighbors_chunk_vec;
+            for (resolved_idx, resolved) in resolved.iter().enumerate() {
+                let out_idx = (i * 32) + resolved_idx;
+                if out_idx >= edge_len {
+                    break;
                 }
 
-                let neighbor = builder.add_node(*neighbor_id).context("add neighbor")?;
-                builder
-                    .add_edge(visiting.node, neighbor, visiting.from_direction)
-                    .context("add neighbor edge")?;
-
-                to_visit.push_back(VisitingPair {
-                    parent: visiting.node,
-                    a: Visiting {
-                        node: neighbor,
-                        from_direction: visiting.from_direction,
-                    },
-                    b: Visiting {
-                        node: common_neighbor,
-                        from_direction: common_neighbor_direction,
-                    },
-                });
+                out_row[out_idx] = *resolved;
             }
         }
     }
 
-    builder.complete()
+    DirectedGraph::new(&rows[1..]).context("complete graph")
+}
+
+fn build_chunk_vec<S: Simd>(simd: S, chunk: &[u16]) -> u16x32<S> {
+    let mut vec = u16x32::splat(simd, 0);
+    vec.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
+
+    vec
+}
+
+fn trace_edge(graph: &BTreeMap<u16, BTreeSet<u16>>, start: u16) -> anyhow::Result<Vec<u16>> {
+    let Some(start_neighbors) = graph.get(&start) else {
+        return Err(anyhow!("Starting node must be in graph"));
+    };
+
+    if start_neighbors.len() != 2 {
+        return Err(anyhow!("Starting node must be corner"));
+    }
+
+    let mut cursor = start;
+    let mut res = Vec::new();
+    let mut visited = BTreeSet::new();
+    loop {
+        res.push(cursor);
+        visited.insert(cursor);
+
+        let neighbors = &graph[&cursor];
+        if cursor != start && neighbors.len() == 2 {
+            return Ok(res);
+        }
+
+        cursor = neighbors
+            .iter()
+            .find(|neighbor| graph[neighbor].len() < 4 && !visited.contains(neighbor))
+            .copied()
+            .expect("must have neighbor with < 4 entries when walking edge");
+    }
 }
 
 fn find_middle(graph: &DirectedGraph, start: Node) -> anyhow::Result<Node> {
-    let Some(start_edges) = graph.get(start) else {
-        return Err(anyhow!("Unknown start node '{}''", start.id()));
+    let start_edges = graph.get(start);
+
+    let Some((direction, _neighbor)) = start_edges.iter().next() else {
+        return Err(anyhow!("Start node '{}' has no edges'", start.id));
     };
 
-    let Some(direction) = start_edges.0.keys().next() else {
-        return Err(anyhow!("Start node '{}' has no edges'", start.id()));
-    };
-
-    let size = count_steps_to_end(graph, start, *direction).context("count steps")?;
+    let size = count_steps_to_end(graph, start, direction).context("count steps")?;
     let mut cursor = start;
-    for walk_direction in [*direction, direction.switch_axis()] {
+    for walk_direction in [direction, direction.switch_axis()] {
         for _ in 0..size / 2 {
-            let edges = graph
-                .get(cursor)
-                .expect("node must be in graph when we walk");
-
-            let Some(next) = edges.in_direction(walk_direction) else {
+            let Some(next) = graph.get(cursor).in_direction(walk_direction) else {
                 return Err(anyhow!(
                     "Could not resolve middle before hitting size/2 ({})",
                     size / 2
@@ -498,10 +375,7 @@ fn count_steps_to_end(
     let mut cursor = start;
     let mut size = 0;
     loop {
-        let edges = graph
-            .get(cursor)
-            .expect("node must be in graph when we walk");
-        let Some(next) = edges.in_direction(direction) else {
+        let Some(next) = graph.get(cursor).in_direction(direction) else {
             return Ok(size);
         };
 
@@ -517,16 +391,13 @@ fn determine_part2_transform(graph: &DirectedGraph) -> anyhow::Result<Transforma
     let node3 = graph.node_for_id(3).expect("node 3 must be in input");
 
     let node1_node2_displacement = shortest_displacement_between(graph, node1, node2)
-        .context("node 1 to node 2")?
-        .expect("nodes must be connected");
+        .expect("nodes 1 and 2 must be connected");
 
     let node1_node3_displacement = shortest_displacement_between(graph, node1, node3)
-        .context("node 1 to node 3")?
-        .expect("nodes must be connected");
+        .expect("nodes 1 and 3 must be connected");
 
     let node2_node3_displacement = shortest_displacement_between(graph, node2, node3)
-        .context("node 2 to node 3")?
-        .expect("nodes must be connected");
+        .expect("nodes 2 and 3 must be connected");
 
     let expected_node1_node2_displacement = displacement(NODE_1_LOCATION, NODE_2_LOCATION);
     let expected_node1_node3_displacement = displacement(NODE_1_LOCATION, NODE_3_LOCATION);
@@ -552,28 +423,15 @@ fn shortest_displacement_between(
     graph: &DirectedGraph,
     start: Node,
     end: Node,
-) -> anyhow::Result<Option<(i64, i64)>> {
-    if graph.get(start).is_none() {
-        return Err(anyhow!("Invalid start node with id '{}'", start.id()));
-    }
-
-    if graph.get(end).is_none() {
-        return Err(anyhow!("Invalid end node with id '{}'", start.id()));
-    }
-
+) -> Option<(i64, i64)> {
     let mut to_visit = VecDeque::from([(start, (0, 0))]);
     let mut visited = BTreeSet::new();
     while let Some((visiting, (a_distance, b_distance))) = to_visit.pop_front() {
         if visiting == end {
-            return Ok(Some((a_distance, b_distance)));
+            return Some((a_distance, b_distance));
         }
 
-        let edge_iter = graph
-            .get(visiting)
-            .expect("walked node must be in graph")
-            .iter();
-
-        for (direction, neighbor) in edge_iter {
+        for (direction, neighbor) in graph.get(visiting).iter() {
             if !visited.insert(neighbor) {
                 continue;
             }
@@ -585,11 +443,11 @@ fn shortest_displacement_between(
                 Direction::BNegative => (a_distance, b_distance - 1),
             };
 
-            to_visit.push_back((*neighbor, new_distance));
+            to_visit.push_back((neighbor, new_distance));
         }
     }
 
-    Ok(None)
+    None
 }
 
 fn displacement(coords1: (i64, i64), coords2: (i64, i64)) -> (i64, i64) {
