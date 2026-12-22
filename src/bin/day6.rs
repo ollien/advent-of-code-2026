@@ -5,8 +5,13 @@ use std::{
     fmt::Display,
     io::{BufRead, BufReader, Read},
 };
+use strum::IntoEnumIterator;
 
 use anyhow::{Context, anyhow};
+
+const NODE_1_LOCATION: (i64, i64) = (47, 30);
+const NODE_2_LOCATION: (i64, i64) = (29, 59);
+const NODE_3_LOCATION: (i64, i64) = (56, 35);
 
 // A direction is arbitrary; we don't technically know which is which, but we do know when we turn
 // 90 degrees
@@ -50,6 +55,18 @@ struct VisitingPair {
 struct Visiting {
     node: Node,
     from_direction: Direction,
+}
+
+#[derive(Debug, Clone, Copy, strum::EnumIter)]
+enum Transformation {
+    Identity,
+    FlipAlongA,
+    FlipAlongB,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    FlipDiagonal,
+    FlipAntiDiagonal,
 }
 
 impl Direction {
@@ -222,6 +239,11 @@ impl DirectedGraph {
         self.nodes.get(&node)
     }
 
+    pub fn node_for_id(&self, id: u16) -> Option<Node> {
+        self.nodes.keys().find(|node| node.id() == id).copied()
+    }
+
+    #[allow(unused)]
     pub fn print_dot(&self) {
         println!("digraph G {{");
         for (node, edges) in self.nodes.iter() {
@@ -233,11 +255,26 @@ impl DirectedGraph {
     }
 }
 
+impl Transformation {
+    pub fn transform(self, (a, b): (i64, i64)) -> (i64, i64) {
+        match self {
+            Self::Identity => (a, b),
+            Self::FlipAlongA => (a, -b),
+            Self::FlipAlongB => (-a, b),
+            Self::Rotate90 => (-b, a),
+            Self::Rotate180 => (-a, -b),
+            Self::Rotate270 => (b, -a),
+            Self::FlipDiagonal => (b, a),
+            Self::FlipAntiDiagonal => (-b, -a),
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let run_info = advent_of_code_2026::init().context("init")?;
     let input = parse_input(&run_info.file).context("parse input")?;
 
-    advent_of_code_2026::run(&run_info, &input, part1, advent_of_code_2026::todo);
+    advent_of_code_2026::run(&run_info, &input, part1, part2);
 
     Ok(())
 }
@@ -257,9 +294,39 @@ fn part1(input: &BTreeMap<u16, BTreeSet<u16>>) -> u16 {
         build_directed_graph(start_node, graph_builder).expect("should be able to build graph");
     let middle_node = find_middle(&graph, start_node).expect("should be able to find middle");
 
-    graph.print_dot();
-
     middle_node.id()
+}
+
+fn part2(input: &BTreeMap<u16, BTreeSet<u16>>) -> String {
+    let start = input
+        .iter()
+        .find_map(|(key, neighbors)| (neighbors.len() == 2).then_some(key))
+        .expect("input must have at least one corner");
+
+    let mut graph_builder = DirectedGraphBuilder::new(input);
+    let start_node = graph_builder
+        .add_node(*start)
+        .expect("start edge is be known");
+
+    let graph =
+        build_directed_graph(start_node, graph_builder).expect("should be able to build graph");
+
+    let transform = determine_part2_transform(&graph)
+        .expect("input must have valid tranformation to coordinates");
+
+    let node1 = graph.node_for_id(1).expect("2026 must be in input");
+    let node2026 = graph.node_for_id(2026).expect("2026 must be in input");
+    let displacement = shortest_displacement_between(&graph, node1, node2026)
+        .expect("start and end nodes are in graph")
+        .expect("path must exist between 1 and 2026");
+
+    let transformed_displacement = transform.transform(displacement);
+    let position2026 = (
+        NODE_1_LOCATION.0 + transformed_displacement.0,
+        NODE_1_LOCATION.1 + transformed_displacement.1,
+    );
+
+    format!("{},{}", position2026.0, position2026.1)
 }
 
 fn build_directed_graph<'a>(
@@ -442,6 +509,91 @@ fn count_steps_to_end(
 
         cursor = next;
     }
+}
+
+fn determine_part2_transform(graph: &DirectedGraph) -> anyhow::Result<Transformation> {
+    let node1 = graph.node_for_id(1).expect("node 1 must be in input");
+    let node2 = graph.node_for_id(2).expect("node 2 must be in input");
+    let node3 = graph.node_for_id(3).expect("node 3 must be in input");
+
+    let node1_node2_displacement = shortest_displacement_between(graph, node1, node2)
+        .context("node 1 to node 2")?
+        .expect("nodes must be connected");
+
+    let node1_node3_displacement = shortest_displacement_between(graph, node1, node3)
+        .context("node 1 to node 3")?
+        .expect("nodes must be connected");
+
+    let node2_node3_displacement = shortest_displacement_between(graph, node2, node3)
+        .context("node 2 to node 3")?
+        .expect("nodes must be connected");
+
+    let expected_node1_node2_displacement = displacement(NODE_1_LOCATION, NODE_2_LOCATION);
+    let expected_node1_node3_displacement = displacement(NODE_1_LOCATION, NODE_3_LOCATION);
+    let expected_node2_node3_displacement = displacement(NODE_2_LOCATION, NODE_3_LOCATION);
+
+    for transformation in Transformation::iter() {
+        let transformed_1_to_2 = transformation.transform(node1_node2_displacement);
+        let transformed_1_to_3 = transformation.transform(node1_node3_displacement);
+        let transformed_2_to_3 = transformation.transform(node2_node3_displacement);
+
+        if transformed_1_to_2 == expected_node1_node2_displacement
+            && transformed_1_to_3 == expected_node1_node3_displacement
+            && transformed_2_to_3 == expected_node2_node3_displacement
+        {
+            return Ok(transformation);
+        }
+    }
+
+    Err(anyhow!("no possible transformation"))
+}
+
+fn shortest_displacement_between(
+    graph: &DirectedGraph,
+    start: Node,
+    end: Node,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    if graph.get(start).is_none() {
+        return Err(anyhow!("Invalid start node with id '{}'", start.id()));
+    }
+
+    if graph.get(end).is_none() {
+        return Err(anyhow!("Invalid end node with id '{}'", start.id()));
+    }
+
+    let mut to_visit = VecDeque::from([(start, (0, 0))]);
+    let mut visited = BTreeSet::new();
+    while let Some((visiting, (a_distance, b_distance))) = to_visit.pop_front() {
+        if visiting == end {
+            return Ok(Some((a_distance, b_distance)));
+        }
+
+        let edge_iter = graph
+            .get(visiting)
+            .expect("walked node must be in graph")
+            .iter();
+
+        for (direction, neighbor) in edge_iter {
+            if !visited.insert(neighbor) {
+                continue;
+            }
+
+            let new_distance = match direction {
+                Direction::APositive => (a_distance + 1, b_distance),
+                Direction::ANegative => (a_distance - 1, b_distance),
+                Direction::BPositive => (a_distance, b_distance + 1),
+                Direction::BNegative => (a_distance, b_distance - 1),
+            };
+
+            to_visit.push_back((*neighbor, new_distance));
+        }
+    }
+
+    Ok(None)
+}
+
+fn displacement(coords1: (i64, i64), coords2: (i64, i64)) -> (i64, i64) {
+    (coords2.0 - coords1.0, coords2.1 - coords1.1)
 }
 
 fn parse_input<R: Read>(file: R) -> anyhow::Result<BTreeMap<u16, BTreeSet<u16>>> {
