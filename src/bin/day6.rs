@@ -1,5 +1,6 @@
 use core::fmt;
 use fearless_simd::{Level, Simd, SimdBase, dispatch, u16x32};
+use itertools::izip;
 use regex::regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -277,28 +278,25 @@ fn build_directed_graph_simd<S: Simd>(
             if let Some(neighbor_after) = row2.get(i + 1) {
                 known_neighbors[i] ^= neighbor_after;
             }
+
+            // We could just calculate the last neighbor here... but SIMD!
         }
 
-        let resolve_neighbors_iter = all_neighbors
-            .chunks(32)
-            .zip(known_neighbors.chunks(32))
-            .enumerate();
+        let resolve_neighbors_iter = izip!(
+            all_neighbors.chunks(32),
+            known_neighbors.chunks(32),
+            out_row.chunks_mut(32),
+        );
 
-        for (i, (all_neighbors_chunk, known_neighbors_chunk)) in resolve_neighbors_iter {
+        for (all_neighbors_chunk, known_neighbors_chunk, out_chunk) in resolve_neighbors_iter {
             let all_neighbors_chunk_vec = build_chunk_vec(simd, all_neighbors_chunk);
             let known_neighbors_chunk_vec = build_chunk_vec(simd, known_neighbors_chunk);
 
             // After finding all the "known" neighbors, and all the neighbors total, whichever is
             // missing must be the neighbor we don't have yet.
             let resolved = all_neighbors_chunk_vec ^ known_neighbors_chunk_vec;
-            for (resolved_idx, resolved) in resolved.iter().enumerate() {
-                let out_idx = (i * 32) + resolved_idx;
-                if out_idx >= edge_len {
-                    break;
-                }
 
-                out_row[out_idx] = *resolved;
-            }
+            out_chunk.copy_from_slice(&resolved.as_slice()[..out_chunk.len()]);
         }
     }
 
