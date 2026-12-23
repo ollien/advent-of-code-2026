@@ -122,14 +122,27 @@ impl<K: Clone + Ord, const N: usize> SolutionMatrixBuilder<K, N> {
 
     pub fn build(self) -> Vec<Vec<f64>> {
         let all_variables = self.all_variables();
+        let variable_indexes = all_variables
+            .iter()
+            .enumerate()
+            .map(|(i, var)| (var, i))
+            .collect::<BTreeMap<_, _>>();
+
         self.equations
             .into_iter()
             .map(|(coefficients, solutions)| {
-                all_variables
-                    .iter()
-                    .map(|variable| coefficients.get(variable).copied().unwrap_or(0.0))
-                    .chain(solutions)
-                    .collect()
+                // We could do this more idiomatically by just looping over all the variables and
+                // doing coefficients.get(variable).unwrap_or(0.0), but this is significantly
+                // faster, since we limit our map lookups.
+                let mut row = vec![0.0; all_variables.len() + N];
+                row[all_variables.len()..all_variables.len() + N].copy_from_slice(&solutions);
+
+                for (coefficient_name, coefficient_value) in &coefficients {
+                    let idx = variable_indexes[&coefficient_name];
+                    row[idx] = *coefficient_value;
+                }
+
+                row
             })
             .collect()
     }
@@ -422,8 +435,14 @@ fn solve_last_var_simd<S: Simd>(simd: S, raw_matrix: Vec<Vec<f64>>) -> anyhow::R
         matrix.swap_rows(pivot_row, i_max);
         for i in pivot_row + 1..rows {
             let f = matrix.get(i, pivot_col) / matrix.get(pivot_row, pivot_col);
-            matrix.add_rows_and_multiply_by_constant(simd, pivot_row, i, -f);
-            matrix.set(i, pivot_col, 0.0);
+
+            // if f is zero (and we have _a lot_ of zeroes in our matrix), we can skip all the multiplication
+            // we don't use a threshold to make sure we don't lose out on some floating point
+            // adjustment
+            if f != 0.0 {
+                matrix.add_rows_and_multiply_by_constant(simd, pivot_row, i, -f);
+                matrix.set(i, pivot_col, 0.0);
+            }
         }
 
         pivot_row += 1;
