@@ -1,5 +1,6 @@
 use core::fmt;
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     io::{BufRead, BufReader, Read},
@@ -7,8 +8,8 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
+use fearless_simd::{Level, Simd, SimdBase, dispatch, f64x8};
 use regex::regex;
-use z3::{Solver, ast::Real};
 
 #[derive(Debug, Clone, Copy)]
 struct Coordinate {
@@ -30,6 +31,22 @@ enum Instruction {
     Absolute(Coordinate),
     RelativeTo(Location, Offset),
     Between(Location, Location),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixVariable<'a> {
+    Dependency(&'a Location),
+    Target(&'a Location),
+}
+
+#[derive(Debug, Clone)]
+struct SolutionMatrixBuilder<K, const N: usize> {
+    equations: Vec<(BTreeMap<K, f64>, [f64; N])>,
+}
+
+#[derive(Debug, Clone)]
+struct SIMDMatrix<S: Simd> {
+    rows: Vec<Vec<f64x8<S>>>,
 }
 
 impl Location {
@@ -67,6 +84,149 @@ impl Add<Offset> for Coordinate {
     }
 }
 
+impl<'a> MatrixVariable<'a> {
+    pub fn new(location: &'a Location, target: &str) -> Self {
+        if location.name() == target {
+            Self::Target(location)
+        } else {
+            Self::Dependency(location)
+        }
+    }
+}
+
+impl PartialOrd for MatrixVariable<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MatrixVariable<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Target(_target1), Self::Target(_target2)) => Ordering::Equal,
+            (Self::Target(_target), _other) => Ordering::Greater,
+            (_other, Self::Target(_target)) => Ordering::Less,
+            (Self::Dependency(a), Self::Dependency(b)) => a.name().cmp(b.name()),
+        }
+    }
+}
+
+impl<K: Clone + Ord, const N: usize> SolutionMatrixBuilder<K, N> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, coefficients: BTreeMap<K, f64>, solutions: [f64; N]) {
+        self.equations.push((coefficients, solutions))
+    }
+
+    pub fn build(self) -> Vec<Vec<f64>> {
+        let all_variables = self.all_variables();
+        self.equations
+            .into_iter()
+            .map(|(coefficients, solutions)| {
+                all_variables
+                    .iter()
+                    .map(|variable| coefficients.get(variable).copied().unwrap_or(0.0))
+                    .chain(solutions)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn all_variables(&self) -> BTreeSet<K> {
+        self.equations
+            .iter()
+            .flat_map(|(coefficients, _solutions)| coefficients.keys().cloned())
+            .collect()
+    }
+}
+
+impl<K, const N: usize> Default for SolutionMatrixBuilder<K, N> {
+    fn default() -> Self {
+        Self {
+            equations: Vec::default(),
+        }
+    }
+}
+
+impl<S: Simd> SIMDMatrix<S> {
+    pub fn new(simd: S, matrix: &[Vec<f64>]) -> anyhow::Result<Self> {
+        if let Some(first_row) = matrix.first()
+            && matrix.iter().any(|row| row.len() != first_row.len())
+        {
+            return Err(anyhow!("All matrix rows must be the same length"));
+        }
+
+        let rows = matrix
+            .iter()
+            .map(|row| {
+                row.chunks(8)
+                    .map(|chunk| {
+                        let mut vec = f64x8::splat(simd, f64::MAX);
+                        vec.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
+
+                        vec
+                    })
+                    .collect()
+            })
+            .collect();
+
+        Ok(Self { rows })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (
+            self.rows.len(),
+            self.rows
+                .first()
+                .map(|row| {
+                    row.iter()
+                        .map(|chunk| {
+                            chunk
+                                .iter()
+                                .filter(|x| x.to_bits() != f64::MAX.to_bits())
+                                .count()
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        let row = &self.rows[i];
+        let chunk_idx = j / 8;
+        let chunk = &row[chunk_idx];
+
+        chunk[j % 8]
+    }
+
+    pub fn set(&mut self, i: usize, j: usize, n: f64) {
+        let row = &mut self.rows[i];
+        let chunk_idx = j / 8;
+        let chunk = &mut row[chunk_idx];
+
+        chunk[j % 8] = n;
+    }
+
+    pub fn swap_rows(&mut self, i: usize, j: usize) {
+        self.rows.swap(i, j);
+    }
+
+    pub fn add_rows_and_multiply_by_constant(&mut self, simd: S, src: usize, dst: usize, n: f64) {
+        let multiply_vec = f64x8::splat(simd, n);
+        let [src_row, dst_row] = self
+            .rows
+            .get_disjoint_mut([src, dst])
+            .expect("src and dst must be different and in bounds");
+
+        for (src_chunk, dst_chunk) in src_row.iter().zip(dst_row.iter_mut()) {
+            *dst_chunk += *src_chunk * multiply_vec;
+        }
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
     let info = advent_of_code_2026::init!().context("init")?;
     let input = parse_input(&info.file).context("parse input")?;
@@ -87,39 +247,6 @@ fn part2(instructions: &BTreeMap<Location, Vec<Instruction>>) -> String {
     let start = Location("X".to_string());
     let subtree_instructions = all_connected_nodes(instructions, &start);
 
-    let all_locations = subtree_instructions
-        .keys()
-        .copied()
-        .chain(
-            subtree_instructions
-                .values()
-                .flat_map(|inner_instructions| {
-                    inner_instructions.iter().flat_map(Instruction::children)
-                }),
-        )
-        .collect::<BTreeSet<&Location>>();
-
-    let variables = all_locations
-        .into_iter()
-        .map(|location| {
-            (
-                location,
-                (
-                    Real::fresh_const(&format!("{}_row", location.name())),
-                    Real::fresh_const(&format!("{}_col", location.name())),
-                ),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    let solver = Solver::new();
-    let zero = Real::from_rational(0, 1);
-    let two = Real::from_rational(2, 1);
-    for (row_var, col_var) in variables.values() {
-        solver.assert(row_var.ge(&zero));
-        solver.assert(col_var.ge(&zero));
-    }
-
     let instructions_iter = subtree_instructions
         .iter()
         .flat_map(|(location, instructions)| {
@@ -128,53 +255,48 @@ fn part2(instructions: &BTreeMap<Location, Vec<Instruction>>) -> String {
                 .map(move |instruction| (location, instruction))
         });
 
+    let mut matrix_builder = SolutionMatrixBuilder::new();
     for (location, instruction) in instructions_iter {
-        let (row_var, col_var) = &variables[location];
+        let location_key = MatrixVariable::new(location, start.name());
 
         match instruction {
             Instruction::Absolute(coordinate) => {
-                solver.assert(row_var.eq(Real::from_rational(coordinate.row.into(), 1)));
-                solver.assert(col_var.eq(Real::from_rational(coordinate.col.into(), 1)));
+                matrix_builder.add(
+                    BTreeMap::from([(location_key, 1.0)]),
+                    [coordinate.row.into(), coordinate.col.into()],
+                );
             }
 
             Instruction::RelativeTo(other, offset) => {
-                let (other_row_var, other_col_var) = &variables[other];
-                solver.assert(
-                    (other_row_var + Real::from_rational(offset.row.into(), 1)).eq(row_var),
-                );
-                solver.assert(
-                    (other_col_var + Real::from_rational(offset.col.into(), 1)).eq(col_var),
+                debug_assert!(*location != other);
+                let other_key = MatrixVariable::new(other, start.name());
+
+                matrix_builder.add(
+                    BTreeMap::from([(location_key, 1.0), (other_key, -1.0)]),
+                    [offset.row.into(), offset.col.into()],
                 );
             }
 
             Instruction::Between(a, b) => {
-                let (a_row_var, a_col_var) = &variables[a];
-                let (b_row_var, b_col_var) = &variables[b];
+                debug_assert!(*location != a);
+                debug_assert!(*location != b);
+                debug_assert!(a != b);
 
-                solver.assert(((a_row_var + b_row_var) / &two).eq(row_var));
-                solver.assert(((a_col_var + b_col_var) / &two).eq(col_var));
+                let a_key = MatrixVariable::new(a, start.name());
+                let b_key = MatrixVariable::new(b, start.name());
+
+                matrix_builder.add(
+                    BTreeMap::from([(location_key, 2.0), (a_key, -1.0), (b_key, -1.0)]),
+                    [0.0, 0.0],
+                );
             }
         }
     }
 
-    let (x_row_var, x_col_var) = &variables[&start];
-    let mut solutions = solver.solutions([x_row_var, x_col_var], false);
+    let matrix = matrix_builder.build();
+    let (row, col) = solve_last_var(matrix).expect("solution must be available");
 
-    let [x_row, x_col] = solutions.next().expect("must have one solution");
-    assert!(solutions.next().is_none(), "More than one solution found");
-
-    let (x_row_numerator, x_row_denominator) =
-        x_row.as_rational().expect("solution must be rational");
-
-    let (x_col_numerator, x_col_denominator) =
-        x_col.as_rational().expect("solution must be rational");
-
-    assert!(
-        x_row_denominator == 1 && x_col_denominator == 1,
-        "solution must be integral"
-    );
-
-    format!("{},{}", x_row_numerator, x_col_numerator)
+    format!("{},{}", row, col)
 }
 
 fn locate(
@@ -269,6 +391,54 @@ fn reverse_index(
     }
 
     res
+}
+
+fn solve_last_var(matrix: Vec<Vec<f64>>) -> anyhow::Result<(f64, f64)> {
+    dispatch!(Level::new(), simd => solve_last_var_simd(simd, matrix))
+}
+
+// Adapted version of https://en.wikipedia.org/wiki/Gaussian_elimination#Pseudocode
+fn solve_last_var_simd<S: Simd>(simd: S, raw_matrix: Vec<Vec<f64>>) -> anyhow::Result<(f64, f64)> {
+    let mut pivot_row = 0;
+    let mut pivot_col = 0;
+
+    let mut matrix = SIMDMatrix::new(simd, &raw_matrix).context("convert matrix")?;
+    let (rows, cols) = matrix.size();
+
+    while pivot_row < rows && pivot_col < cols.strict_sub(2) {
+        let i_max = (pivot_row..rows)
+            .max_by_key(|i| {
+                // Stupid dumb hack: we're taking the absolute value so comparing the bits here actually
+                // sorts properly
+                matrix.get(*i, pivot_col).abs().to_bits()
+            })
+            .expect("pivot row must be less than rows, so we will iterate at least once");
+
+        if matrix.get(i_max, pivot_col).abs() < 0.0001 {
+            pivot_col += 1;
+            continue;
+        }
+
+        matrix.swap_rows(pivot_row, i_max);
+        for i in pivot_row + 1..rows {
+            let f = matrix.get(i, pivot_col) / matrix.get(pivot_row, pivot_col);
+            matrix.add_rows_and_multiply_by_constant(simd, pivot_row, i, -f);
+            matrix.set(i, pivot_col, 0.0);
+        }
+
+        pivot_row += 1;
+        pivot_col += 1;
+    }
+
+    let x = matrix.get(rows - 1, cols - 3);
+    if x.abs() < 0.0001 {
+        return Err(anyhow!("No solution found"));
+    }
+
+    let x_row = matrix.get(rows - 1, cols - 2);
+    let x_col = matrix.get(rows - 1, cols - 1);
+
+    Ok((x_row / x, x_col / x))
 }
 
 fn parse_input<R: Read>(file: R) -> anyhow::Result<BTreeMap<Location, Vec<Instruction>>> {
